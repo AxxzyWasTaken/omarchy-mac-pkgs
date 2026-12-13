@@ -8,7 +8,10 @@ source "$(dirname "$0")/base-test.sh"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-helper="$ROOT/lib/wifi-iwd-profiles"
+"$ROOT/install" "$work/root"
+marker=/var/lib/omarchy-mac/wifi-iwd-migrated
+helper="$work/root/usr/lib/omarchy-mac/wifi-iwd-profiles"
+sed -i "s|$marker|$work/root$marker|g" "$helper"
 state="$work/iwd"
 mkdir -p "$work/bin" "$work/nm"
 cat >"$work/bin/omarchy-hw-platform" <<'STUB'
@@ -26,14 +29,28 @@ STUB
 # show secrets, and escapes : and \ unless told not to.
 cat >"$work/bin/nmcli" <<'STUB'
 #!/bin/bash
+set -eu
+if [[ $1 == "connection" && $2 == "modify" ]]; then
+  [[ $# == 6 && $3 == "uuid" && $5 == "connection.interface-name" && -z $6 ]] || exit 1
+  [[ ${FAIL_MODIFY:-} != "$4" ]] || exit 1
+  echo "$4" >>"$NM/modified"
+  sed -i '/^interface-name=/d' "$NM/$4.nmconnection"
+  exit
+fi
 if [[ ${*: -2:1} != uuid ]]; then
+  [[ ${OFFLINE:-no} != "yes" ]] || exit 1
   cat "$NM/connections"
   exit
 fi
 script=
 [[ $* == *--show-secrets* ]] || script='9s/.*/<hidden>/;'
 [[ $* == *'--escape no'* ]] || script+='s/[\\:]/\\&/g'
-sed "$script" "$NM/${*: -1}"
+uuid=${*: -1}
+[[ ${FAIL_READ:-} != "$uuid" ]] || exit 1
+sed "$script" "$NM/$uuid"
+if [[ $* == *",connection.interface-name "* && -f $NM/$uuid.nmconnection ]]; then
+  sed -n 's/^interface-name=//p' "$NM/$uuid.nmconnection"
+fi
 STUB
 chmod +x "$work/bin/"*
 export PATH="$work/bin:$PATH" NM="$work/nm" OMARCHY_MAC_IWD_STATE="$state"
@@ -65,11 +82,38 @@ connection open 210 Open Open infrastructure no yes ''
 connection hotspot 200 Hotspot Hotspot ap no yes '' wpa-psk 0 hotspot-password
 profile() { grep -v '^#' "$state/$1.psk"; }
 
+# NetworkManager owns the keyfiles and changes only the named UUID.
+keyfile() {
+  printf '[connection]\ntype=%s\ninterface-name=%s\n' "$2" "$3" >"$NM/$1.nmconnection"
+  chmod 600 "$NM/$1.nmconnection"
+}
+keyfile home wifi wld0
+printf '[wifi]\nssid=Home Net\n[wifi-security]\nkey-mgmt=wpa-psk\npsk=correct horse\n' >>"$NM/home.nmconnection"
+sed '/^interface-name=/d' "$NM/home.nmconnection" >"$work/expected"
+keyfile office wifi wlp1s0
+keyfile cafe wifi wlan0
+keyfile attic wifi custom0
+keyfile alice wifi wld0
+keyfile agent wifi wld0
+keyfile hotspot wifi wld0
+for name in ethernet thunderbolt; do
+  echo "400:$name:802-3-ethernet" >>"$NM/connections"
+  keyfile "$name" ethernet wld0
+done
+
+out=$(OFFLINE=yes "$helper") || fail 'an offline install defers migration'
+[[ ! -e $work/root$marker && ! -e $NM/modified ]] || fail 'no daemon means no migration marker'
+
 out=$(BACKEND=wpa_supplicant "$helper") || fail 'another backend is not an error' "$out"
-[[ -z $out && ! -e $state ]] || fail 'NetworkManager on wpa_supplicant gives iwd nothing' "$out"
+[[ -z $out && ! -e $state && ! -e $NM/modified && ! -e $work/root$marker ]] || fail 'NetworkManager on wpa_supplicant gives iwd nothing' "$out"
 pass 'nothing is written unless NetworkManager is configured for iwd'
 
 out=$("$helper") || fail 'the saved networks are carried over' "$out"
+[[ -f $NM/modified && $(<"$NM/modified") == $'home\noffice' ]] || fail 'only saved Wi-Fi profiles with old wl names lose their pin'
+cmp -s "$work/expected" "$NM/home.nmconnection" && [[ $(stat -c %a "$NM/home.nmconnection") == 600 ]] ||
+  fail 'the wld0 profile keeps its SSID, PSK and private mode'
+[[ -f $work/root$marker ]] || fail 'a completed migration needs no boot fallback'
+pass 'wld0 and wlp1s0 profiles can match wlan0 without changing private keys or unrelated connections'
 [[ $(profile 'Home Net') == $'[Security]\nPassphrase=correct horse' ]] || fail 'a passphrase is carried over' "$(profile 'Home Net')"
 [[ $(stat -c %a "$state") == 700 && $(stat -c %a "$state/Home Net.psk") == 600 ]] || fail 'the profiles are private to root'
 [[ $(profile '=4a6f65277320436166c3a9') == $'[Security]\nPassphrase=sesame' ]] ||
@@ -88,10 +132,34 @@ pass 'saved WPA-PSK and SAE networks get the profile NetworkManager writes for a
 pass 'agent-owned, unsaved, missing and single-user keys, enterprise, open and access point connections get none, and the newest connection wins'
 
 printf '[Security]\nPassphrase=changed in iwd\n' >"$state/Home Net.psk"
+rm "$NM/modified"
+keyfile office wifi wld1
 out=$("$helper") || fail 'setup runs again' "$out"
+[[ ! -e $NM/modified ]] || fail 'setup neither rewrites unpinned profiles nor removes later pins' "$out"
 [[ $(<"$state/Home Net.psk") == $'[Security]\nPassphrase=changed in iwd' && -z $out ]] || fail 'a profile iwd already has stays' "$out"
 pass 'a profile iwd already has stays when setup runs again'
 
 sed -n '/^if \[\[ -z \$root \]\]; then$/,/^fi$/p' "$ROOT/bin/omarchy-mac-setup-system" |
   grep -Fxq '  "$root/usr/lib/omarchy-mac/wifi-iwd-profiles"' || fail 'system setup runs the helper on the live machine only'
 pass 'system setup gives iwd the saved networks on the live machine only'
+
+# A package-only install may never run live setup. Exercise the installed fallback.
+unit=omarchy-mac-wifi-iwd-profiles.service
+units=$work/root/usr/lib/systemd/system
+[[ $(readlink "$units/NetworkManager.service.wants/$unit") == "../$unit" ]] || fail 'NetworkManager pulls in the migration'
+for setting in 'After=NetworkManager.service' "ConditionPathExists=!$marker" 'ExecStart=/usr/lib/omarchy-mac/wifi-iwd-profiles'; do
+  grep -Fxq "$setting" "$units/$unit" || fail "the migration unit needs $setting"
+done
+stub_systemd_boot_targets "$work/root"
+install -m755 "$work/bin/omarchy-hw-apple-silicon" "$work/root/usr/bin/"
+systemd-analyze --root="$work/root" verify --man=no "/usr/lib/systemd/system/$unit" || fail 'systemd accepts the migration unit'
+rm "$work/root$marker"
+keyfile home wifi wld0
+FAIL_READ=home "$helper"
+[[ ! -e $work/root$marker && $(<"$NM/modified") == "office" ]] || fail 'a read failure stays retryable without blocking other profiles'
+FAIL_MODIFY=home "$helper"
+[[ ! -e $work/root$marker && $(<"$NM/modified") == "office" ]] || fail 'an update failure stays retryable'
+out=$("$helper") || fail 'the boot fallback runs with existing iwd profiles'
+[[ -f $work/root$marker && $(<"$NM/modified") == $'office\nhome' && $(profile 'Home Net') == $'[Security]\nPassphrase=changed in iwd' ]] ||
+  fail 'an existing iwd profile does not hide a stale NetworkManager pin'
+pass 'package-only installs repair stale pins once NetworkManager starts and retry incomplete migrations'
