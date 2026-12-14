@@ -16,6 +16,7 @@ set -euo pipefail
 export LC_ALL=C
 
 dir=${OMARCHY_MAC_IWD_STATE:-/var/lib/iwd}
+marker=/var/lib/omarchy-mac/wifi-iwd-migrated
 
 omarchy-hw-apple-silicon || exit 0
 NetworkManager --print-config 2>/dev/null | grep -x 'wifi.backend=iwd' >/dev/null || exit 0
@@ -27,14 +28,22 @@ escape() {
   printf '%s' "$value"
 }
 
+# A chroot or an inactive daemon leaves the migration for NetworkManager's
+# next start. Never record a partial inventory as a successful migration.
+connections=$(nmcli --escape no --terse --fields TIMESTAMP,UUID,TYPE connection show 2>/dev/null | sort -t: -k1,1nr) || exit 0
+complete=yes
 while IFS=: read -r _ uuid type; do
   [[ $type == 802-11-wireless ]] || continue
   mapfile -t value < <(nmcli --escape no --show-secrets --get-values \
-    connection.id,802-11-wireless.ssid,802-11-wireless.mode,802-11-wireless.hidden,connection.autoconnect,connection.permissions,802-11-wireless-security.key-mgmt,802-11-wireless-security.psk-flags,802-11-wireless-security.psk \
+    connection.id,802-11-wireless.ssid,802-11-wireless.mode,802-11-wireless.hidden,connection.autoconnect,connection.permissions,802-11-wireless-security.key-mgmt,802-11-wireless-security.psk-flags,802-11-wireless-security.psk,connection.interface-name \
     connection show uuid "$uuid")
+  if ! wait "$!"; then
+    complete=no
+    continue
+  fi
   id=${value[0]:-} ssid=${value[1]:-} mode=${value[2]:-} hidden=${value[3]:-}
   autoconnect=${value[4]:-} permissions=${value[5]:-} key_mgmt=${value[6]:-}
-  flags=${value[7]:-} psk=${value[8]:-}
+  flags=${value[7]:-} psk=${value[8]:-} interface=${value[9]:-}
 
   [[ -n $ssid && ${#ssid} -le 32 && $mode =~ ^(infrastructure)?$ && $key_mgmt =~ ^(wpa-psk|sae)$ ]] || continue
   # iwd offers every profile to every user, so NetworkManager writes none for a
@@ -48,6 +57,12 @@ while IFS=: read -r _ uuid type; do
     key=PreSharedKey
   else
     continue
+  fi
+
+  # Switching to iwd can replace wld0 with wlan0. Drop the old pin through
+  # NetworkManager even when iwd already knows the network. Later pins stay.
+  if [[ ! -e $marker && $interface == wl* && $interface != wlan* ]]; then
+    nmcli connection modify uuid "$uuid" connection.interface-name "" || complete=no
   fi
 
   if [[ $ssid =~ ^[A-Za-z0-9\ _-]+$ ]]; then
@@ -72,4 +87,8 @@ while IFS=: read -r _ uuid type; do
   } >"$tmp"
   mv -f -- "$tmp" "$file"
   echo "Gave iwd the saved Wi-Fi network $ssid"
-done < <(nmcli --escape no --terse --fields TIMESTAMP,UUID,TYPE connection show 2>/dev/null | sort -t: -k1,1nr)
+done <<<"$connections"
+
+if [[ $complete == "yes" && ! -e $marker ]]; then
+  install -Dm600 /dev/null "$marker"
+fi

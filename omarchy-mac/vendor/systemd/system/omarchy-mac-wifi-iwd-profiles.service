@@ -1,0 +1,10 @@
+[Unit]
+Description=Carry saved Wi-Fi profiles over to iwd
+After=NetworkManager.service
+Before=NetworkManager-wait-online.service
+ConditionPathExists=!/var/lib/omarchy-mac/wifi-iwd-migrated
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/omarchy-hw-apple-silicon
+ExecStart=/usr/lib/omarchy-mac/wifi-iwd-profiles
